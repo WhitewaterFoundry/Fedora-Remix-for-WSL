@@ -104,6 +104,20 @@ steps:
         az storage blob upload-batch "${storage[@]}" --destination '$web' \
           --destination-path "$publish_prefix" --source "$repo" --overwrite false \
           --content-cache-control 'public, max-age=86400, immutable' --no-progress -o none
+        # Azure CLI batch uploads can report a partial failure without a nonzero exit.
+        find "$repo" -type f -printf "$publish_prefix/%P\t%s\n" |
+          LC_ALL=C sort > "$work/expected-blobs"
+        az storage blob list "${storage[@]}" --container-name '$web' \
+          --prefix "$publish_prefix/" --num-results '*' \
+          --query '[].[name,properties.contentLength]' -o tsv |
+          LC_ALL=C sort > "$work/published-blobs"
+        LC_ALL=C comm -23 "$work/expected-blobs" "$work/published-blobs" > "$work/missing-blobs"
+        if [[ -s $work/missing-blobs ]]; then
+          printf 'Upload is incomplete. Missing blobs or incorrect sizes:\n' >&2
+          cat "$work/missing-blobs" >&2
+          exit 1
+        fi
+
         # The conditional write prevents concurrent runs from replacing a newer index.
         az storage blob upload "${storage[@]}" --container-name '$web' \
           --name "$repomd_blob" --file "$work/repomd.xml" "${index_condition[@]}" \
