@@ -1,0 +1,142 @@
+# Upload RPMs to rpm-incoming/fedora/44/<architecture>/ before running.
+trigger: none
+pr: none
+
+parameters:
+  - name: architecture
+    type: string
+    default: x86_64
+    values:
+      - x86_64
+      - aarch64
+
+pool:
+  vmImage: ubuntu-24.04
+
+steps:
+  - checkout: none
+
+  - bash: |
+      set -euo pipefail
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends createrepo-c rpm dnf
+    displayName: Install RPM repository tools
+
+  - task: AzureCLI@2
+    displayName: Rebuild and publish the Fedora staging indexes
+    inputs:
+      azureSubscription: Fedora-RPM-Staging-Azure
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        work=$(mktemp -d)
+        trap 'rm -rf -- "$work"' EXIT
+        source_prefix="fedora/44/$TARGET_ARCH"
+        publish_prefix="staging/$source_prefix"
+        repomd_blob="$publish_prefix/repodata/repomd.xml"
+        repo="$work/repo"
+        mkdir -p "$work/input" "$repo/Packages"
+
+        storage=(--account-name "$STORAGE_ACCOUNT" --auth-mode login --only-show-errors)
+        index_exists=$(az storage blob exists "${storage[@]}" --container-name '$web' \
+          --name "$repomd_blob" --query exists -o tsv)
+        if [[ $index_exists == true ]]; then
+          etag=$(az storage blob show "${storage[@]}" --container-name '$web' \
+            --name "$repomd_blob" --query properties.etag -o tsv)
+          test -n "$etag"
+          index_condition=(--overwrite true --if-match "$etag")
+        else
+          index_condition=(--if-none-match '*')
+        fi
+
+        incoming_manifest() {
+          az storage blob list "${storage[@]}" --container-name rpm-incoming \
+            --prefix "$source_prefix/" --num-results '*' \
+            --query "[?ends_with(name, '.rpm')].[name,properties.etag]" -o tsv | LC_ALL=C sort
+        }
+        incoming_manifest > "$work/manifest-before"
+        if [[ ! -s $work/manifest-before ]]; then
+          printf 'Upload RPMs to rpm-incoming/%s/ before running this pipeline.\n' "$source_prefix" >&2
+          exit 1
+        fi
+
+        az storage blob download-batch "${storage[@]}" --source rpm-incoming \
+          --destination "$work/input" --pattern "$source_prefix/*.rpm" --no-progress -o none
+
+        incoming_manifest > "$work/manifest-after"
+        if ! cmp -s "$work/manifest-before" "$work/manifest-after"; then
+          printf 'The input RPMs changed during download. Run again after the upload finishes.\n' >&2
+          exit 1
+        fi
+        find "$work/input/$source_prefix" -type f -name '*.rpm' -print0 > "$work/rpm-paths"
+        expected_count=$(wc -l < "$work/manifest-before")
+        rpm_count=0
+        declare -A package_digests=()
+        while IFS= read -r -d '' package; do
+          package_id=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$package")
+          package_arch=${package_id##*.}
+          if [[ $package_arch != "$TARGET_ARCH" && $package_arch != noarch ]]; then
+            printf '%s has architecture %s. Expected %s or noarch.\n' \
+              "${package##*/}" "$package_arch" "$TARGET_ARCH" >&2
+            exit 1
+          fi
+          digest=$(sha256sum < "$package")
+          digest=${digest%% *}
+          if [[ -v package_digests[$package_id] && ${package_digests[$package_id]} != "$digest" ]]; then
+            printf 'The input has different binaries with the same RPM identity %s.\n' "$package_id" >&2
+            exit 1
+          fi
+          package_digests[$package_id]=$digest
+          directory="$repo/Packages/$digest"
+          mkdir -p "$directory"
+          mv -- "$package" "$directory/${package##*/}"
+          rpm_count=$((rpm_count + 1))
+        done < "$work/rpm-paths"
+        if [[ $rpm_count -ne $expected_count ]]; then
+          printf 'Expected %s RPMs and downloaded %s.\n' "$expected_count" "$rpm_count" >&2
+          exit 1
+        fi
+
+        createrepo_c --unique-md-filenames "$repo"
+        mv -- "$repo/repodata/repomd.xml" "$work/repomd.xml"
+        # Immutable package and index paths allow older DNF clients to finish.
+        az storage blob upload-batch "${storage[@]}" --destination '$web' \
+          --destination-path "$publish_prefix" --source "$repo" --overwrite false \
+          --content-cache-control 'public, max-age=86400, immutable' --no-progress -o none
+        # Azure CLI batch uploads can report a partial failure without a nonzero exit.
+        find "$repo" -type f -printf "$publish_prefix/%P\t%s\n" |
+          LC_ALL=C sort > "$work/expected-blobs"
+        az storage blob list "${storage[@]}" --container-name '$web' \
+          --prefix "$publish_prefix/" --num-results '*' \
+          --query '[].[name,properties.contentLength]' -o tsv |
+          LC_ALL=C sort > "$work/published-blobs"
+        LC_ALL=C comm -23 "$work/expected-blobs" "$work/published-blobs" > "$work/missing-blobs"
+        if [[ -s $work/missing-blobs ]]; then
+          printf 'Upload is incomplete. Missing blobs or incorrect sizes:\n' >&2
+          cat "$work/missing-blobs" >&2
+          exit 1
+        fi
+
+        # The conditional write prevents concurrent runs from replacing a newer index.
+        az storage blob upload "${storage[@]}" --container-name '$web' \
+          --name "$repomd_blob" --file "$work/repomd.xml" "${index_condition[@]}" \
+          --content-type application/xml --content-cache-control 'no-cache, must-revalidate' \
+          --no-progress -o none
+
+        repo_url="$STORAGE_ENDPOINT/$publish_prefix"
+        curl --fail --silent --show-error --retry 4 \
+          "$repo_url/repodata/repomd.xml" -o "$work/remote-repomd.xml"
+        cmp -- "$work/repomd.xml" "$work/remote-repomd.xml"
+        dnf --quiet --releasever=44 --forcearch="$TARGET_ARCH" \
+          --setopt="cachedir=$work/dnf-cache" --setopt="logdir=$work" --setopt=reposdir=/dev/null \
+          --repofrompath="fedora-remix-staging,$repo_url" --repo=fedora-remix-staging \
+          repoquery --available --queryformat='%{name}-%{version}-%{release}.%{arch}' \
+          > "$work/remote-packages"
+        test -s "$work/remote-packages"
+        cat "$work/remote-packages"
+        printf 'Fedora Remix staging repository: %s/\n' "$repo_url"
+    env:
+      TARGET_ARCH: ${{ parameters.architecture }}
+      STORAGE_ACCOUNT: wwffedorastgad6cebe3ac32
+      STORAGE_ENDPOINT: https://wwffedorastgad6cebe3ac32.z6.web.core.windows.net
