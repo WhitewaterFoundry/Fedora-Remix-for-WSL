@@ -1,0 +1,125 @@
+# Publish one Fedora 44 architecture from a completed Azure Pipelines build.
+# Set the Azure service connection to a federated identity with access to staging.
+trigger: none
+pr: none
+
+parameters:
+  - name: sourceProject
+    displayName: Azure DevOps project containing the RPM build
+    type: string
+  - name: sourcePipelineId
+    displayName: RPM build pipeline definition ID
+    type: string
+  - name: sourceRunId
+    displayName: RPM build run ID
+    type: string
+  - name: sourceArtifact
+    displayName: RPM pipeline artifact
+    type: string
+    default: rpms
+  - name: architecture
+    type: string
+    default: x86_64
+    values:
+      - x86_64
+      - aarch64
+  - name: azureServiceConnection
+    displayName: Fedora staging Azure service connection
+    type: string
+
+pool:
+  vmImage: ubuntu-24.04
+
+steps:
+  - checkout: none
+
+  - task: DownloadPipelineArtifact@2
+    displayName: Download RPMs from the selected build
+    inputs:
+      buildType: specific
+      project: ${{ parameters.sourceProject }}
+      definition: ${{ parameters.sourcePipelineId }}
+      buildVersionToDownload: specific
+      pipelineId: ${{ parameters.sourceRunId }}
+      artifactName: ${{ parameters.sourceArtifact }}
+      targetPath: $(Pipeline.Workspace)/rpm-input
+
+  - bash: |
+      set -euo pipefail
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends createrepo-c rpm dnf
+
+      mkdir -p "$REPO_DIR/Packages"
+      find "$RPM_INPUT" -type f -name '*.rpm' -print0 > "$REPO_DIR/rpms"
+      while IFS= read -r -d '' package; do
+        package_arch=$(rpm -qp --qf '%{ARCH}' "$package")
+        if [[ $package_arch != "$TARGET_ARCH" && $package_arch != noarch ]]; then
+          continue
+        fi
+
+        destination="$REPO_DIR/Packages/${package##*/}"
+        if [[ -f $destination ]]; then
+          cmp -- "$package" "$destination"
+        else
+          cp -- "$package" "$destination"
+        fi
+      done < "$REPO_DIR/rpms"
+      rm -- "$REPO_DIR/rpms"
+
+      if [[ -z $(find "$REPO_DIR/Packages" -type f -print -quit) ]]; then
+        printf 'The selected build has no RPMs for %s.\n' "$TARGET_ARCH" >&2
+        exit 1
+      fi
+      createrepo_c "$REPO_DIR"
+    displayName: Build the Fedora RPM indexes
+    env:
+      RPM_INPUT: $(Pipeline.Workspace)/rpm-input
+      REPO_DIR: $(Agent.TempDirectory)/fedora-rpm
+      TARGET_ARCH: ${{ parameters.architecture }}
+
+  - task: AzureCLI@2
+    displayName: Publish and verify the staging repository
+    inputs:
+      azureSubscription: ${{ parameters.azureServiceConnection }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        prefix="staging/$BUILD_BUILDID-$SYSTEM_JOBATTEMPT/fedora/44/$TARGET_ARCH"
+
+        az storage blob upload-batch --account-name "$STORAGE_ACCOUNT" \
+          --auth-mode login --destination '$web' --destination-path "$prefix" \
+          --source "$REPO_DIR" --pattern 'Packages/*.rpm' --overwrite false \
+          --only-show-errors --output none
+
+        for metadata in "$REPO_DIR"/repodata/*; do
+          if [[ ${metadata##*/} == repomd.xml ]]; then
+            continue
+          fi
+          az storage blob upload --account-name "$STORAGE_ACCOUNT" --auth-mode login \
+            --container-name '$web' --name "$prefix/repodata/${metadata##*/}" \
+            --file "$metadata" --if-none-match '*' --only-show-errors --output none
+        done
+
+        az storage blob upload --account-name "$STORAGE_ACCOUNT" --auth-mode login \
+          --container-name '$web' --name "$prefix/repodata/repomd.xml" \
+          --file "$REPO_DIR/repodata/repomd.xml" --if-none-match '*' \
+          --content-type application/xml --only-show-errors --output none
+
+        repo_url="$STORAGE_ENDPOINT/$prefix"
+        curl --fail --silent --show-error --retry 4 \
+          "$repo_url/repodata/repomd.xml" -o "$REPO_DIR/remote-repomd.xml"
+        cmp -- "$REPO_DIR/repodata/repomd.xml" "$REPO_DIR/remote-repomd.xml"
+        dnf --quiet --releasever=44 --forcearch="$TARGET_ARCH" \
+          --setopt="cachedir=$REPO_DIR/dnf-cache" --setopt="logdir=$REPO_DIR" --setopt=reposdir=/dev/null \
+          --repofrompath="fedora-remix-staging,$repo_url" --repo=fedora-remix-staging \
+          repoquery --available --queryformat='%{name}-%{version}-%{release}.%{arch}' \
+          > "$REPO_DIR/remote-packages"
+        test -s "$REPO_DIR/remote-packages"
+        cat "$REPO_DIR/remote-packages"
+        printf 'Fedora Remix staging repository: %s/\n' "$repo_url"
+    env:
+      REPO_DIR: $(Agent.TempDirectory)/fedora-rpm
+      TARGET_ARCH: ${{ parameters.architecture }}
+      STORAGE_ACCOUNT: wwffedorastgad6cebe3ac32
+      STORAGE_ENDPOINT: https://wwffedorastgad6cebe3ac32.z6.web.core.windows.net
