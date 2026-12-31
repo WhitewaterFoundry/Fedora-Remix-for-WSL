@@ -1,4 +1,4 @@
-# Upload RPMs to rpm-incoming/fedora/44/<architecture>/ before running.
+# Upload RPMs to rpm-incoming/fedora/<fedoraVersion>/<architecture>/ before running.
 trigger: none
 pr: none
 
@@ -9,6 +9,14 @@ variables:
   - group: WhitewaterFoundry-RPM-Signing
 
 parameters:
+  - name: fedoraVersion
+    displayName: Fedora release
+    type: string
+    default: '44'
+    values:
+      - '43'
+      - '44'
+
   - name: architecture
     type: string
     default: x86_64
@@ -104,7 +112,7 @@ steps:
             print(hashlib.file_digest(rpm, "sha256").hexdigest())
         PYTHON
         body_digest() { python3 "$work/rpm-body-digest.py" "$1"; }
-        source_prefix="fedora/44/$TARGET_ARCH"
+        source_prefix="fedora/$FEDORA_VERSION/$TARGET_ARCH"
         publish_prefix="staging/$source_prefix"
         repomd_blob="$publish_prefix/repodata/repomd.xml"
         signature_blob="$repomd_blob.asc"
@@ -312,7 +320,7 @@ steps:
           "$repo_url/repodata/repomd.xml.asc" -o "$work/remote-repomd.xml.asc"
         cmp -- "$work/repomd.xml.asc" "$work/remote-repomd.xml.asc"
         gpg --batch --verify "$work/remote-repomd.xml.asc" "$work/remote-repomd.xml"
-        dnf -y --quiet --releasever=44 --forcearch="$TARGET_ARCH" \
+        dnf -y --quiet --releasever="$FEDORA_VERSION" --forcearch="$TARGET_ARCH" \
           --setopt="cachedir=$work/dnf-cache" --setopt="logdir=$work" --setopt=reposdir=/dev/null \
           --repofrompath="fedora-remix-staging,$repo_url" --repo=fedora-remix-staging \
           --setopt="fedora-remix-staging.gpgkey=file://$public_key" \
@@ -326,6 +334,7 @@ steps:
       GPG_PRIVATE_KEY: $(rpmSigningKey.secureFilePath)
       GPG_PASSPHRASE: $(GPG_PASSPHRASE)
       GPG_KEY_FINGERPRINT: $(GPG_KEY_FINGERPRINT)
+      FEDORA_VERSION: ${{ parameters.fedoraVersion }}
       TARGET_ARCH: ${{ parameters.architecture }}
       STORAGE_ACCOUNT: wwffedorastgad6cebe3ac32
       STORAGE_ENDPOINT: https://wwffedorastgad6cebe3ac32.z6.web.core.windows.net
