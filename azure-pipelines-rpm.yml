@@ -1,0 +1,340 @@
+# Upload RPMs to rpm-incoming/fedora/<fedoraVersion>/<architecture>/ before running.
+trigger: none
+pr: none
+
+# Restrict the signing resources in the Azure DevOps Library to this pipeline
+# and approved branches. Enable an exclusive lock check on the variable group.
+lockBehavior: sequential
+variables:
+  - group: WhitewaterFoundry-RPM-Signing
+
+parameters:
+  - name: fedoraVersion
+    displayName: Fedora release
+    type: string
+    default: '44'
+    values:
+      - '43'
+      - '44'
+
+  - name: architecture
+    type: string
+    default: x86_64
+    values:
+      - x86_64
+      - aarch64
+
+pool:
+  vmImage: ubuntu-24.04
+
+steps:
+  - checkout: none
+
+  - bash: |
+      set -euo pipefail
+      sudo apt-get update -qq
+      sudo apt-get install -y --no-install-recommends createrepo-c rpm dnf gnupg
+    displayName: Install RPM repository tools
+
+  - task: DownloadSecureFile@1
+    name: rpmSigningKey
+    displayName: Download RPM signing key
+    inputs:
+      secureFile: whitewaterfoundry-private.asc
+
+  - task: AzureCLI@2
+    displayName: Sign RPMs and rebuild the Fedora staging indexes
+    inputs:
+      azureSubscription: Fedora-RPM-Staging-Azure
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        umask 077
+        export LC_ALL=C
+        work=$(mktemp -d)
+        export GNUPGHOME="$work/gnupg"
+        mkdir -m 700 "$GNUPGHOME"
+        lease_id=
+        cleanup() {
+          if [[ -n $lease_id ]]; then
+            az storage blob lease release "${storage[@]}" --container-name '$web' \
+              --blob-name "$lock_blob" --lease-id "$lease_id" -o none || true
+          fi
+          gpgconf --kill gpg-agent || true
+          rm -rf -- "$work"
+        }
+        trap cleanup EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        fingerprint=${GPG_KEY_FINGERPRINT^^}
+        [[ $fingerprint =~ ^[0-9A-F]{40}$ ]] || { echo 'Invalid signing fingerprint' >&2; exit 1; }
+        test -n "$GPG_PASSPHRASE"
+        printf '%s' "$GPG_PASSPHRASE" > "$work/passphrase"
+        unset GPG_PASSPHRASE
+        gpg_args=(--batch --no-tty --pinentry-mode loopback --passphrase-file "$work/passphrase")
+        gpg "${gpg_args[@]}" --import "$GPG_PRIVATE_KEY"
+        # Require exactly the expected primary key, not an arbitrary key from the secure file.
+        gpg --batch --with-colons --list-secret-keys > "$work/secret-keys"
+        mapfile -t imported < <(awk -F: '$1=="sec"{primary=1} $1=="fpr" && primary {print $10; primary=0}' "$work/secret-keys")
+        [[ ${#imported[@]} -eq 1 && ${imported[0]} == "$fingerprint" ]]
+        public_key="$work/RPM-GPG-KEY-whitewaterfoundry"
+        gpg --batch --armor --export "$fingerprint" > "$public_key"
+        test -s "$public_key"
+        mkdir "$work/rpmdb"
+        rpmkeys --dbpath "$work/rpmdb" --import "$public_key"
+        # With an isolated RPM keyring, require an actual valid signature, not just digests.
+        verify_rpm() {
+          local report
+          report=$(rpmkeys --dbpath "$work/rpmdb" --checksig --verbose "$1") || return 1
+          grep -Eiq 'Signature.*: OK' <<< "$report"
+        }
+        # The RPM lead and signature header are not part of the signed package body.
+        # Check that signing (or reusing a signed copy) never changes header or payload.
+        cat > "$work/rpm-body-digest.py" <<'PYTHON'
+        import hashlib
+        import os
+        import struct
+        import sys
+
+        with open(sys.argv[1], "rb") as rpm:
+            lead, sig = rpm.read(96), rpm.read(16)
+            if lead[:4] != bytes.fromhex("edabeedb") or sig[:4] != bytes.fromhex("8eade801"):
+                raise ValueError("Invalid RPM lead or signature header")
+            entries, size = struct.unpack(">II", sig[8:16])
+            offset = 96 + ((16 + 16 * entries + size + 7) // 8) * 8
+            if offset + 16 > os.fstat(rpm.fileno()).st_size:
+                raise ValueError("Invalid RPM signature header size")
+            rpm.seek(offset)
+            if rpm.read(4) != bytes.fromhex("8eade801"):
+                raise ValueError("Invalid RPM main header")
+            rpm.seek(offset)
+            print(hashlib.file_digest(rpm, "sha256").hexdigest())
+        PYTHON
+        body_digest() { python3 "$work/rpm-body-digest.py" "$1"; }
+        source_prefix="fedora/$FEDORA_VERSION/$TARGET_ARCH"
+        publish_prefix="staging/$source_prefix"
+        repomd_blob="$publish_prefix/repodata/repomd.xml"
+        signature_blob="$repomd_blob.asc"
+        lock_blob="$publish_prefix/repodata/.publish-lock"
+        key_blob=keys/RPM-GPG-KEY-whitewaterfoundry
+        repo="$work/repo"
+        mkdir -p "$work/input" "$repo/Packages"
+
+        storage=(--account-name "$STORAGE_ACCOUNT" --auth-mode login --only-show-errors)
+        index_exists=$(az storage blob exists "${storage[@]}" --container-name '$web' \
+          --name "$repomd_blob" --query exists -o tsv)
+        if [[ $index_exists == true ]]; then
+          etag=$(az storage blob show "${storage[@]}" --container-name '$web' \
+            --name "$repomd_blob" --query properties.etag -o tsv)
+          test -n "$etag"
+          index_condition=(--overwrite true --if-match "$etag")
+        else
+          index_condition=(--if-none-match '*')
+        fi
+
+        # Publish the public key once; a different key needs an explicit rotation plan.
+        if [[ $(az storage blob exists "${storage[@]}" --container-name '$web' --name "$key_blob" --query exists -o tsv) != true ]]; then
+          az storage blob upload "${storage[@]}" --container-name '$web' --name "$key_blob" \
+            --file "$public_key" --if-none-match '*' --overwrite false --content-type application/pgp-keys \
+            --content-cache-control 'no-cache, must-revalidate' --no-progress -o none || true
+        fi
+        az storage blob download "${storage[@]}" --container-name '$web' --name "$key_blob" \
+          --file "$work/published-key" --no-progress -o none
+        cmp "$public_key" "$work/published-key" || {
+          echo 'Published signing key differs; explicit key rotation is required.' >&2; exit 1;
+        }
+
+        incoming_manifest() {
+          az storage blob list "${storage[@]}" --container-name rpm-incoming \
+            --prefix "$source_prefix/" --num-results '*' \
+            --query "[?ends_with(name, '.rpm')].[name,properties.etag]" -o tsv | LC_ALL=C sort
+        }
+        incoming_manifest > "$work/manifest-before"
+        if [[ ! -s $work/manifest-before ]]; then
+          printf 'Upload RPMs to rpm-incoming/%s/ before running this pipeline.\n' "$source_prefix" >&2
+          exit 1
+        fi
+
+        az storage blob download-batch "${storage[@]}" --source rpm-incoming \
+          --destination "$work/input" --pattern "$source_prefix/*.rpm" --no-progress -o none
+
+        incoming_manifest > "$work/manifest-after"
+        if ! cmp -s "$work/manifest-before" "$work/manifest-after"; then
+          printf 'The input RPMs changed during download. Run again after the upload finishes.\n' >&2
+          exit 1
+        fi
+        find "$work/input/$source_prefix" -type f -name '*.rpm' -print0 > "$work/rpm-paths"
+        expected_count=$(wc -l < "$work/manifest-before")
+        rpm_count=0
+        declare -A package_digests=()
+        while IFS= read -r -d '' package; do
+          package_id=$(rpm -qp --qf '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}' "$package")
+          package_arch=${package_id##*.}
+          if [[ $package_arch != "$TARGET_ARCH" && $package_arch != noarch ]]; then
+            printf '%s has architecture %s. Expected %s or noarch.\n' \
+              "${package##*/}" "$package_arch" "$TARGET_ARCH" >&2
+            exit 1
+          fi
+          digest=$(sha256sum < "$package")
+          digest=${digest%% *}
+          if [[ -v package_digests[$package_id] && ${package_digests[$package_id]} != "$digest" ]]; then
+            printf 'The input has different binaries with the same RPM identity %s.\n' "$package_id" >&2
+            exit 1
+          fi
+          package_digests[$package_id]=$digest
+          filename=${package##*/}
+          [[ $filename =~ ^[A-Za-z0-9._+~%-]+\.rpm$ ]] || { echo 'Unsafe RPM filename' >&2; exit 1; }
+          # Use a stable cache key based on the exact incoming file and signing key.
+          # Reusing a verified published copy avoids new signatures and duplicate storage on every run.
+          relative="Packages/signed/$fingerprint/$digest/$filename"
+          blob="$publish_prefix/$relative"
+          signed="$repo/$relative"
+          mkdir -p "${signed%/*}"
+          original_body=$(body_digest "$package")
+          if [[ $(az storage blob exists "${storage[@]}" --container-name '$web' --name "$blob" --query exists -o tsv) != true ]]; then
+            cp -- "$package" "$signed"
+            # RPM v4 supports a single OpenPGP signature. Originals, including any
+            # upstream signatures, remain unchanged in the private incoming container.
+            if ! verify_rpm "$signed"; then
+              rpmsign --define "_gpg_name $fingerprint" \
+                --define "__gpg /usr/bin/gpg" \
+                --define "_gpg_digest_algo sha256" \
+                --define "_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback --passphrase-file $work/passphrase" \
+                --resign "$signed"
+            fi
+            verify_rpm "$signed"
+            [[ $(body_digest "$signed") == "$original_body" ]]
+            # A concurrent publisher may win this create. Always download and verify
+            # the actual stored bytes, so our index describes that exact copy.
+            az storage blob upload "${storage[@]}" --container-name '$web' --name "$blob" \
+              --file "$signed" --if-none-match '*' --overwrite false --validate-content \
+              --content-cache-control 'public, max-age=86400, immutable' --no-progress -o none || true
+            rm -- "$signed"
+          fi
+          az storage blob download "${storage[@]}" --container-name '$web' --name "$blob" \
+            --file "$signed" --overwrite true --no-progress -o none
+          verify_rpm "$signed" || { echo "Invalid signature on $filename" >&2; exit 1; }
+          [[ $(body_digest "$signed") == "$original_body" ]] || {
+            echo "Published RPM differs from incoming body: $filename" >&2; exit 1;
+          }
+          touch -d "@$(rpm -qp --qf '%{BUILDTIME}' "$package")" "$signed"
+          rpm_count=$((rpm_count + 1))
+        done < "$work/rpm-paths"
+        if [[ $rpm_count -ne $expected_count ]]; then
+          printf 'Expected %s RPMs and downloaded %s.\n' "$expected_count" "$rpm_count" >&2
+          exit 1
+        fi
+
+        createrepo_c --unique-md-filenames "$repo"
+        mv -- "$repo/repodata/repomd.xml" "$work/repomd.xml"
+        gpg "${gpg_args[@]}" --local-user "$fingerprint" --digest-algo SHA256 \
+          --armor --detach-sign --output "$work/repomd.xml.asc" "$work/repomd.xml"
+        gpg --batch --verify "$work/repomd.xml.asc" "$work/repomd.xml"
+        # The immutable packages were already uploaded individually. Publish only hashed indexes.
+        az storage blob upload-batch "${storage[@]}" --destination '$web' \
+          --destination-path "$publish_prefix/repodata" --source "$repo/repodata" --overwrite false \
+          --content-cache-control 'public, max-age=86400, immutable' --no-progress -o none
+        # Azure CLI batch uploads can report a partial failure without a nonzero exit.
+        find "$repo" -type f -printf "$publish_prefix/%P\t%s\n" |
+          LC_ALL=C sort > "$work/expected-blobs"
+        az storage blob list "${storage[@]}" --container-name '$web' \
+          --prefix "$publish_prefix/" --num-results '*' \
+          --query '[].[name,properties.contentLength]' -o tsv |
+          LC_ALL=C sort > "$work/published-blobs"
+        LC_ALL=C comm -23 "$work/expected-blobs" "$work/published-blobs" > "$work/missing-blobs"
+        if [[ -s $work/missing-blobs ]]; then
+          printf 'Upload is incomplete. Missing blobs or incorrect sizes:\n' >&2
+          cat "$work/missing-blobs" >&2
+          exit 1
+        fi
+
+        # Only one writer may switch the fixed metadata/signature pair at a time.
+        # A hard-cancelled run can leave this lease held; break it only after confirming
+        # that no publisher is running, then rerun to repair the pair if necessary.
+        if [[ $(az storage blob exists "${storage[@]}" --container-name '$web' --name "$lock_blob" --query exists -o tsv) != true ]]; then
+          : > "$work/lock"
+          az storage blob upload "${storage[@]}" --container-name '$web' --name "$lock_blob" \
+            --file "$work/lock" --if-none-match '*' --overwrite false --no-progress -o none || true
+        fi
+        lease_id=$(az storage blob lease acquire "${storage[@]}" --container-name '$web' \
+          --blob-name "$lock_blob" --lease-duration -1 -o tsv)
+        test -n "$lease_id"
+        # Recheck the earlier ETag while holding the lock, and check incoming once more.
+        current_exists=$(az storage blob exists "${storage[@]}" --container-name '$web' --name "$repomd_blob" --query exists -o tsv)
+        [[ $current_exists == "$index_exists" ]] || { echo 'Index changed; rerun.' >&2; exit 1; }
+        if [[ $current_exists == true ]]; then
+          current_etag=$(az storage blob show "${storage[@]}" --container-name '$web' --name "$repomd_blob" --query properties.etag -o tsv)
+          [[ $current_etag == "$etag" ]] || { echo 'Index changed; rerun.' >&2; exit 1; }
+        fi
+        incoming_manifest > "$work/manifest-final"
+        cmp -s "$work/manifest-before" "$work/manifest-final" || {
+          echo 'Incoming RPMs changed during publication; rerun.' >&2; exit 1;
+        }
+        # Static Blob hosting cannot atomically replace two blobs. Readers fail closed
+        # during the short signature/XML switch. Do not cache either fixed object.
+        had_signature=$(az storage blob exists "${storage[@]}" --container-name '$web' --name "$signature_blob" --query exists -o tsv)
+        if [[ $had_signature == true ]]; then
+          az storage blob download "${storage[@]}" --container-name '$web' --name "$signature_blob" \
+            --file "$work/previous-signature" --no-progress -o none
+        fi
+        az storage blob upload "${storage[@]}" --container-name '$web' \
+          --name "$signature_blob" --file "$work/repomd.xml.asc" --overwrite true \
+          --content-type application/pgp-signature --content-cache-control 'no-cache, must-revalidate' \
+          --no-progress -o none
+        if ! az storage blob upload "${storage[@]}" --container-name '$web' \
+          --name "$repomd_blob" --file "$work/repomd.xml" "${index_condition[@]}" \
+          --content-type application/xml --content-cache-control 'no-cache, must-revalidate' \
+          --no-progress -o none; then
+          # Restore the previous signature only when the old XML is still confirmed.
+          # If the write outcome is unknown, fail closed and let a rerun repair it.
+          still_exists=$(az storage blob exists "${storage[@]}" --container-name '$web' --name "$repomd_blob" --query exists -o tsv)
+          old_index=false
+          if [[ $index_exists == false && $still_exists == false ]]; then
+            old_index=true
+          elif [[ $index_exists == true && $still_exists == true ]]; then
+            still_etag=$(az storage blob show "${storage[@]}" --container-name '$web' --name "$repomd_blob" --query properties.etag -o tsv)
+            if [[ $still_etag == "$etag" ]]; then old_index=true; fi
+          fi
+          if [[ $old_index == true ]]; then
+            if [[ $had_signature == true ]]; then
+              az storage blob upload "${storage[@]}" --container-name '$web' --name "$signature_blob" \
+                --file "$work/previous-signature" --overwrite true --content-type application/pgp-signature \
+                --content-cache-control 'no-cache, must-revalidate' --no-progress -o none
+            else
+              az storage blob delete "${storage[@]}" --container-name '$web' --name "$signature_blob" -o none
+            fi
+          fi
+          echo 'Metadata commit failed; rerun after checking the publishing lock.' >&2
+          exit 1
+        fi
+
+        repo_url="$STORAGE_ENDPOINT/$publish_prefix"
+        curl --fail --silent --show-error --retry 4 \
+          "$STORAGE_ENDPOINT/$key_blob" -o "$work/remote-public-key"
+        cmp -- "$public_key" "$work/remote-public-key"
+        curl --fail --silent --show-error --retry 4 \
+          "$repo_url/repodata/repomd.xml" -o "$work/remote-repomd.xml"
+        cmp -- "$work/repomd.xml" "$work/remote-repomd.xml"
+        curl --fail --silent --show-error --retry 4 \
+          "$repo_url/repodata/repomd.xml.asc" -o "$work/remote-repomd.xml.asc"
+        cmp -- "$work/repomd.xml.asc" "$work/remote-repomd.xml.asc"
+        gpg --batch --verify "$work/remote-repomd.xml.asc" "$work/remote-repomd.xml"
+        dnf -y --quiet --releasever="$FEDORA_VERSION" --forcearch="$TARGET_ARCH" \
+          --setopt="cachedir=$work/dnf-cache" --setopt="logdir=$work" --setopt=reposdir=/dev/null \
+          --repofrompath="fedora-remix-staging,$repo_url" --repo=fedora-remix-staging \
+          --setopt="fedora-remix-staging.gpgkey=file://$public_key" \
+          --setopt=fedora-remix-staging.repo_gpgcheck=1 --setopt=fedora-remix-staging.gpgcheck=1 \
+          repoquery --available --queryformat='%{name}-%{version}-%{release}.%{arch}' \
+          > "$work/remote-packages"
+        test -s "$work/remote-packages"
+        cat "$work/remote-packages"
+        printf 'Fedora Remix staging repository: %s/\n' "$repo_url"
+    env:
+      GPG_PRIVATE_KEY: $(rpmSigningKey.secureFilePath)
+      GPG_PASSPHRASE: $(GPG_PASSPHRASE)
+      GPG_KEY_FINGERPRINT: $(GPG_KEY_FINGERPRINT)
+      FEDORA_VERSION: ${{ parameters.fedoraVersion }}
+      TARGET_ARCH: ${{ parameters.architecture }}
+      STORAGE_ACCOUNT: wwffedorastgad6cebe3ac32
+      STORAGE_ENDPOINT: https://wwffedorastgad6cebe3ac32.z6.web.core.windows.net
